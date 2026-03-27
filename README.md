@@ -149,7 +149,7 @@ plt.semilogy(x_axis, G_loss_list, label='G_loss')
 
 ![真实图片](gan_samples/real_image.png)
 
-## 🎨 生成图片演化过程  
+## 🎨 生成图片演化过程  （让我们康康生成器为了骗过判别器做了哪些努力？😕）
 
 ### Epoch 10
 ![Epoch 10](gan_samples/fake_image-10.png)
