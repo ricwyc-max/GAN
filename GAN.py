@@ -35,9 +35,17 @@ random_seed = 456
 learning_rate = 0.001
 num_epoch = 500
 batch_size = 128
-latent_size = 2  # 使用2维潜空间便于可视化
+latent_size = 100  # 使用2维潜空间便于可视化
 image_size = 28 * 28  # 784
 hidden_size = 256
+#优化GAN的G
+lambda_div = 0.5 #差异性权重，权重越大，损失中越同质损失越大，生成的图越多样性
+'''
+lambda_div = 0：完全不考虑多样性，只追求图像逼真（容易导致 mode collapse，生成器只会生成几种相同的图像）
+lambda_div = 0.1：多样性占 10% 的权重，主要追求逼真，稍微鼓励多样性
+lambda_div = 1.0：逼真和多样性同等重要
+lambda_div = 10.0：多样性占主导，可能生成完全不同的图像但质量很差
+'''
 
 # 设置随机种子（确保可重复性）
 torch.manual_seed(random_seed)
@@ -111,6 +119,10 @@ D = nn.Sequential(
     nn.LeakyReLU(0.2),
     nn.Linear(hidden_size,hidden_size),
     nn.LeakyReLU(0.2),
+    nn.Linear(hidden_size,hidden_size),
+    nn.LeakyReLU(0.2),
+    nn.Linear(hidden_size,hidden_size),
+    nn.LeakyReLU(0.2),
     nn.Linear(hidden_size,1),
     nn.Sigmoid()
 )
@@ -152,6 +164,53 @@ G = nn.Sequential(
     nn.Tanh()
 
 )
+
+
+# ================================== 02 构建生成器（反卷积版本，适配 MNIST 28x28） =================================
+# 基于反卷积（转置卷积）的生成器
+# 输入：潜在向量 z [batch, latent_size]
+# 输出：图像 [batch, img_channels, 28, 28]，值范围 [-1, 1]
+
+img_size = 28                      # MNIST 图像尺寸 28x28
+img_channels = 1                   # 灰度图通道数
+feature_dim = 64                   # 基础特征维度
+
+# 计算初始特征图大小和上采样次数
+# 更好的方案：从 7x7 开始，7 -> 14 -> 28 (2次上采样)
+
+init_size = 7                      # 初始特征图大小 7x7
+num_upsample = 2                   # 上采样次数：7 -> 14 -> 28
+
+build_deconv_generator = nn.Sequential(
+    # ========== 全连接层：将潜在向量映射到初始特征图空间 ==========
+    # 输入：latent_size 维的潜在向量 (默认 100)
+    # 输出：feature_dim * 4 * 7 * 7 维的向量（因为要经过2次上采样，通道数减半2次：64*4 -> 64*2 -> 64）
+    nn.Linear(latent_size, feature_dim * 4 * init_size * init_size),
+    nn.BatchNorm1d(feature_dim * 4 * init_size * init_size),
+    nn.ReLU(True),
+
+    # ========== 重塑操作：将一维向量变为 4D 特征图 ==========
+    # 输入形状：[batch, feature_dim*4*7*7]
+    # 输出形状：[batch, feature_dim*4, 7, 7]
+    nn.Unflatten(dim=1, unflattened_size=(feature_dim * 4, init_size, init_size)),
+
+    # ========== 反卷积块 1: 7x7 → 14x14 ==========
+    nn.Conv2d(feature_dim * 4, feature_dim * 4, kernel_size=3, stride=1, padding=1),
+    nn.ConvTranspose2d(feature_dim * 4, feature_dim * 2, kernel_size=4, stride=2, padding=1),
+    nn.BatchNorm2d(feature_dim * 2),
+    nn.ReLU(True),
+
+    # ========== 反卷积块 2: 14x14 → 28x28 ==========
+    nn.Conv2d(feature_dim * 2, feature_dim * 2, kernel_size=3, stride=1, padding=1),
+    nn.ConvTranspose2d(feature_dim * 2, feature_dim, kernel_size=4, stride=2, padding=1),
+    nn.BatchNorm2d(feature_dim),
+    nn.ReLU(True),
+
+    # ========== 输出层: 28x28 → 28x28 (调整通道数) ==========
+    nn.Conv2d(feature_dim, img_channels, kernel_size=3, stride=1, padding=1),
+    nn.Tanh()
+)
+
 #==================================03定义损失函数，优化器等=================================
 #通常在深度学习中，图像数据可能经过了标准化处理，取值范围从[0,1]或者[-1,1]
 #denorm函数的作用就是将输入数据范围从[-1,1]转回到[0,1]，即逆标准化的过程
@@ -159,11 +218,13 @@ G = nn.Sequential(
 #把判别器和生成器迁移到GPU上
 D = D.to(device)
 G = G.to(device)
+build_deconv_generator = build_deconv_generator.to(device)
 
 #定义判别器的损失函数交叉熵及优化器
 criterion = nn.BCELoss()
-d_optimizer = torch.optim.Adam(D.parameters(),lr=0.0002)
-g_optimizer = torch.optim.Adam(G.parameters(),lr=0.0002)
+d_optimizer = torch.optim.Adam(D.parameters(),lr=0.0001)
+g_optimizer = torch.optim.Adam(G.parameters(),lr=0.0001)
+build_deconv_generator_optimizer = torch.optim.Adam(build_deconv_generator.parameters(),lr=0.0001)
 
 #Clamp函数x限制在区间[min,max]内
 def denorm(x):
@@ -173,6 +234,41 @@ def denorm(x):
 def reset_grad():
     d_optimizer.zero_grad()
     g_optimizer.zero_grad()
+    build_deconv_generator_optimizer.zero_grad()
+
+def batch_pairwise_difference_fast(fake_images):
+    """
+    结果：一个介于 0 到 1（或 0 到 2，取决于像素范围）的标量数值。
+    例如：
+    如果所有图像完全相同 → normalized_diff = 0
+    如果所有图像完全相反（如一张全0，一张全1）→ normalized_diff ≈ 1（当像素值在 [0,1] 范围时）
+    向量化版本，计算效率更高
+    """
+    batch_size = fake_images.size(0)
+
+    if batch_size < 2:
+        return torch.tensor(0.0, device=fake_images.device)
+
+    # 展平: [batch, C*H*W]
+    flat = fake_images.view(batch_size, -1)
+    num_pixels = flat.size(1)
+
+    # 计算所有两两组合的差异矩阵
+    # 方法: 利用广播，计算所有点对之间的 L1 距离
+    # 扩展维度: [batch, 1, D] 和 [1, batch, D] -> [batch, batch, D]
+    diff_matrix = torch.abs(flat.unsqueeze(1) - flat.unsqueeze(0))  # [batch, batch, D]
+
+    # 提取上三角部分（不包括对角线）
+    mask = torch.triu(torch.ones(batch_size, batch_size, device=fake_images.device), diagonal=1).bool()
+    upper_tri_diffs = diff_matrix[mask]  # [num_pairs, D]
+
+    # 对每个 pair 求和，然后求平均
+    total_diff = upper_tri_diffs.sum()
+    num_pairs = mask.sum().item()
+
+    normalized_diff = total_diff / (num_pairs * num_pixels)
+
+    return normalized_diff
 
 #开始训练
 total_step = len(train_loader)
@@ -224,8 +320,16 @@ for epoch in range(num_epoch):
 
         #定义判别器对假图片（即由潜在空间点生成的图片）的损失函数
         z = torch.randn(batch,latent_size).to(device)
+        #==================================================
+        #1、使用MLP版本
+        # with torch.no_grad():  # 训练D时G不更新
+        #     fake_images = G(z)
+        #==================================================
+        #2、使用反卷积版本
         with torch.no_grad():  # 训练D时G不更新
-            fake_images = G(z)
+            fake_images = build_deconv_generator(z)
+            fake_images = fake_images.view(batch_size, -1)#展平
+        #==================================================
         outputs = D(fake_images)
         d_loss_fake = criterion(outputs,fake_labels)
         fake_score = outputs
@@ -289,11 +393,25 @@ for epoch in range(num_epoch):
         #越来越靠近真图片
         # g_optimizer.zero_grad()  # 只清零生成器的梯度
         z = torch.randn(batch,latent_size).to(device)
-        fake_images = G(z)
+        #==================================================
+        #1、使用MLP版本
+        # fake_images = G(z)
+        #==================================================
+        #2、使用反卷积版本
+        fake_images = build_deconv_generator(z)
+        fake_images = fake_images.view(batch_size, -1)#展平
+        #==================================================
+
         outputs = D(fake_images)
 
         # 生成器的目标是让判别器认为假图片是真图片
-        g_loss = criterion(outputs,real_labels)# 使用real_labels (0.9)
+        g_loss_gan = criterion(outputs,real_labels)# 使用real_labels (0.9)
+        # 计算批次内图像差异（标量）
+        diff_score = batch_pairwise_difference_fast(fake_images)
+        # 作为损失项（让生成器最大化这个差异）
+        g_loss_diversity = -diff_score  # 因为我们要最小化损失
+        g_loss = g_loss_gan + lambda_div * g_loss_diversity
+
         G_loss_list.append(g_loss.item())
 
         #对生成器、判别器的梯度清零
@@ -301,7 +419,13 @@ for epoch in range(num_epoch):
         reset_grad()
         g_loss.backward()
         # torch.nn.utils.clip_grad_norm_(G.parameters(), max_norm=1.0)
+        #==================================================
+        #1、使用MLP版本
         g_optimizer.step()
+        #==================================================
+        #2、使用反卷积版本
+        build_deconv_generator_optimizer.step()
+        #==================================================
 
         #打印训练信息
         if (i+1)%200 == 0:
@@ -321,7 +445,13 @@ for epoch in range(num_epoch):
 
 
 #保存模型
-torch.save(G.state_dict(),'G.ckpt')
+#==================================================
+#1、使用MLP版本
+# torch.save(G.state_dict(),'G.ckpt')
+#==================================================
+#2、使用反卷积版本
+torch.save(build_deconv_generator.state_dict(),'G.ckpt')
+#==================================================
 torch.save(D.state_dict(),'D.ckpt')
 
 
