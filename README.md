@@ -28,6 +28,189 @@ GAN/
 ├── G.ckpt                 # 生成器模型权重
 └── D.ckpt                 # 判别器模型权重
 ```
+# GAN 版本更新说明
+
+## Version 1.1.0 (2026-03-30)
+
+### 🚀 新增特性
+
+#### 1. 反卷积生成器架构
+- **新增** `build_deconv_generator`：基于转置卷积（ConvTranspose2d）的生成器
+- 相比原MLP生成器，反卷积架构能更好地捕捉图像空间结构
+- 生成图像质量显著提升，细节更丰富
+
+**架构对比：**
+| 组件 | 原MLP版本 | 新反卷积版本 |
+|------|-----------|--------------|
+| 特征提取 | 全连接层 | 卷积+反卷积层 |
+| 空间结构 | 忽略（展平处理） | 保留（2D特征图） |
+| 参数量 | ~500K | ~2.5M |
+| 生成质量 | 模糊 | 清晰 |
+
+#### 2. 多样性增强机制
+- **新增** `lambda_div` 超参数（默认0.5）：控制生成图像的多样性权重
+- **新增** `batch_pairwise_difference_fast()`：批量计算批次内图像差异
+- **改进** 生成器损失函数：`L_G = L_gan + lambda_div * (-diff_score)`
+
+**效果说明：**
+- `lambda_div = 0`：仅追求逼真，易模式崩溃
+- `lambda_div = 0.5`：平衡逼真与多样性（推荐）
+- `lambda_div = 1.0`：多样性权重增加
+- `lambda_div = 10.0`：多样性主导，可能牺牲质量
+
+#### 3. 标签平滑
+- **新增** `get_labels(batch, smooth=True)` 函数
+- 使用平滑标签（真实图→0.9，假图→0.1）替代硬标签（1/0）
+- 有效防止判别器过于自信，缓解模式崩溃
+
+#### 4. 梯度裁剪
+- 添加 `torch.nn.utils.clip_grad_norm_()` 调用（默认max_norm=1.0）
+- 增强训练稳定性，防止梯度爆炸
+
+### 🔧 优化改进
+
+#### 训练流程优化
+- 分离 `reset_grad()` 函数统一管理梯度清零
+- 支持MLP和反卷积两种生成器的独立优化器
+- 优化器学习率统一调整为 `0.0001`（原为0.001）
+
+#### 代码结构优化
+- 删除冗余的 `import` 语句（`netron`, `OrderedDict`等）
+- 统一 `device` 定义位置
+- 增加详细的代码注释
+
+### 📊 参数变更
+
+| 参数 | 原值 | 新值 | 说明 |
+|------|------|------|------|
+| `learning_rate` | 0.001 | 0.0001 | 降低学习率，训练更稳定 |
+| `lambda_div` | - | 0.5 | 新增多样性权重 |
+| `n_critic` | - | 2 | 新增判别器训练频率（预留） |
+| 生成器层数 | 4层 | 9层 | MLP版本加深 |
+
+### 🔄 兼容性说明
+
+- **向后兼容**：保留原MLP生成器代码（已注释），可快速切换
+- **模型权重**：新版本生成器权重保存为 `G.ckpt`，与旧版本不兼容
+- **推荐使用**：反卷积生成器版本
+
+### 📁 文件变更
+
+```
+GAN/
+├── GAN.py                 # 重构：反卷积生成器、多样性损失、标签平滑
+├── README.md              # 更新：反映新特性
+├── G.ckpt                 # 新格式：反卷积生成器权重
+└── D.ckpt                 # 判别器权重（格式不变）
+```
+
+### 📝 使用示例
+
+#### 切换生成器版本
+```python
+# 使用MLP版本（注释取消）
+fake_images = G(z)
+g_optimizer.step()
+
+# 使用反卷积版本（当前默认）
+fake_images = build_deconv_generator(z)
+build_deconv_generator_optimizer.step()
+```
+
+#### 调整多样性
+```python
+# 文件开头修改 lambda_div 值
+lambda_div = 0.5   # 平衡
+lambda_div = 0     # 关闭多样性增强
+lambda_div = 1.0   # 强多样性
+```
+
+### ⚠️ 已知问题
+
+1. `n_critic` 参数当前未启用（预留用于后续优化）
+2. 反卷积生成器训练较慢（参数量增加约5倍）
+3. `build_deconv_generator` 与 `D` 的输入输出格式需要手动 `view` 展平
+
+### 🔜 下版本计划
+
+- [ ] 启用 `n_critic` 动态训练策略
+- [ ] 实现 WGAN-GP 损失函数
+- [ ] 添加 FID 评估指标
+- [ ] 支持多GPU训练
+
+---
+
+**升级建议**：建议所有用户升级到 v1.1.0，反卷积架构能显著提升生成质量。如有特殊需求（如极简模型），可切换回MLP版本。
+
+---
+
+## 🎨 生成图片演化过程  （让我们康康生成器为了骗过判别器做了哪些努力？😕）
+
+### Epoch 10
+![Epoch 10](gan_samples_1/fake_image-10.png)
+
+### Epoch 20
+![Epoch 20](gan_samples_1/fake_image-20.png)
+
+### Epoch 30
+![Epoch 30](gan_samples_1/fake_image-30.png)
+
+### Epoch 40
+![Epoch 40](gan_samples_1/fake_image-40.png)
+
+### Epoch 50
+![Epoch 50](gan_samples_1/fake_image-50.png)
+
+### Epoch 60
+![Epoch 60](gan_samples_1/fake_image-60.png)
+
+### Epoch 70
+![Epoch 70](gan_samples_1/fake_image-70.png)
+
+### Epoch 80
+![Epoch 80](gan_samples_1/fake_image-80.png)
+
+### Epoch 90
+![Epoch 90](gan_samples_1/fake_image-90.png)
+
+### Epoch 100
+![Epoch 100](gan_samples_1/fake_image-100.png)
+
+### Epoch 140
+![Epoch 140](gan_samples_1/fake_image-140.png)
+
+### Epoch 150
+![Epoch 150](gan_samples_1/fake_image-150.png)
+
+### Epoch 160
+![Epoch 160](gan_samples_1/fake_image-160.png)
+
+### Epoch 170
+![Epoch 170](gan_samples_1/fake_image-170.png)
+
+### Epoch 180
+![Epoch 180](gan_samples_1/fake_image-180.png)
+
+### Epoch 190
+![Epoch 190](gan_samples_1/fake_image-190.png)
+
+### Epoch 210
+![Epoch 210](gan_samples_1/fake_image-220.png)
+
+### Epoch 220
+![Epoch 220](gan_samples_1/fake_image-220.png)
+
+### Epoch 220
+![Epoch 220](gan_samples_1/fake_image-230.png)
+
+### Epoch 220
+![Epoch 220](gan_samples_1/fake_image-240.png)
+
+### 最终结果（剩下的自己看文件夹）
+### Epoch 500
+![Epoch 500](gan_samples_1/fake_image-500.png)
+
+---
 
 ## 🚀 快速开始
 
